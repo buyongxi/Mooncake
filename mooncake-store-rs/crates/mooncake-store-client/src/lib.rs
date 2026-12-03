@@ -6,6 +6,7 @@ mod control_plane;
 mod memory;
 mod observability;
 mod placement;
+mod put_quarantine;
 mod route_directory;
 mod transport;
 

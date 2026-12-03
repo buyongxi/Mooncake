@@ -2456,9 +2456,9 @@ impl Drop for StoreClient {
             return;
         };
         let mut state = self.state.lock();
-        for (_, handle) in std::mem::take(&mut state.remote_segments) {
-            let _ = transport.close_segment(handle);
-        }
+        let remote_segments = std::mem::take(&mut state.remote_segments)
+            .into_values()
+            .collect::<Vec<_>>();
         if let Some(mut memory) = state.memory.take() {
             let segments = memory.storage_segments();
             for segment in segments {
@@ -2476,7 +2476,18 @@ impl Drop for StoreClient {
                         .remove_storage_segment(local_transport.as_ref(), &segment.segment_name);
                 }
             }
-            let _ = memory.release_scratch(transport);
+            // Do not call transport teardown under the state lock. A retained
+            // PUT may still need these handles and the scratch registration.
+            drop(state);
+            memory.retire_scratch(
+                Arc::clone(self.transport.as_ref().unwrap()),
+                remote_segments,
+            );
+        } else {
+            drop(state);
+            for handle in remote_segments {
+                let _ = transport.close_segment(handle);
+            }
         }
     }
 

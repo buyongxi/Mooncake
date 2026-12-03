@@ -23841,6 +23841,7 @@ fn migration_applied_reply_loss_keeps_publicly_readable_generation() {
 mod allocation_lifecycle_tests;
 mod background_eviction_alignment_tests;
 mod clock_hit_alignment_tests;
+mod native_put_lifetime_tests;
 mod offload_waves_alignment_tests;
 mod pinned_reconcile_review_tests;
 mod public_placement_rollback_tests;

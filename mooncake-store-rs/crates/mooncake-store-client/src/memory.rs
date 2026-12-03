@@ -559,6 +559,12 @@ impl LocalMemoryState {
     pub fn release_scratch(self, transport: &dyn StoreTransport) -> Result<()> {
         self.scratch.release(transport)
     }
+
+    pub(crate) fn retire_scratch(self, transport: Arc<dyn StoreTransport>, segments: Vec<u64>) {
+        // Reservations keep the registration and allocation alive, even after
+        // the client has returned an error and is being destroyed.
+        *self.scratch.backing.retired.lock() = Some((transport, segments));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -601,8 +607,41 @@ struct StorageExtent {
 
 #[derive(Debug)]
 struct ScratchSpace {
-    regions: Vec<RegisteredRegion>,
+    backing: Arc<ScratchBacking>,
     state: Arc<Mutex<ScratchAllocatorState>>,
+}
+
+type RetiredScratch = (Arc<dyn StoreTransport>, Vec<u64>);
+
+struct ScratchBacking {
+    regions: Vec<RegisteredRegion>,
+    // Set once by client teardown. The last reservation performs cleanup.
+    retired: Mutex<Option<RetiredScratch>>,
+}
+
+impl std::fmt::Debug for ScratchBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchBacking")
+            .field("regions", &self.regions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ScratchBacking {
+    fn drop(&mut self) {
+        if let Some((transport, segments)) = self.retired.get_mut().take() {
+            for handle in segments {
+                if let Err(error) = transport.close_segment(handle) {
+                    tracing::warn!(handle, %error, "failed to close retired PUT segment");
+                }
+            }
+            if let Err(error) =
+                release_registered_regions(transport.as_ref(), std::mem::take(&mut self.regions))
+            {
+                tracing::error!(%error, "failed to release retired PUT scratch");
+            }
+        }
+    }
 }
 
 impl ScratchSpace {
@@ -635,20 +674,24 @@ impl ScratchSpace {
         }
         Ok(Self {
             state: Arc::new(Mutex::new(ScratchAllocatorState::new(&regions))),
-            regions,
+            backing: Arc::new(ScratchBacking {
+                regions,
+                retired: Mutex::new(None),
+            }),
         })
     }
 
     fn plan(&self, lengths: &[usize]) -> Result<ScratchReservation> {
+        let regions = &self.backing.regions;
         let mut state = self.state.lock();
         let mut allocations = Vec::with_capacity(lengths.len());
         let mut reservations = Vec::with_capacity(lengths.len());
         for (index, length) in lengths.iter().copied().enumerate() {
-            let start = index % self.regions.len();
+            let start = index % regions.len();
             let mut placed = None;
-            for step in 0..self.regions.len() {
-                let region_index = (start + step) % self.regions.len();
-                let region = &self.regions[region_index];
+            for step in 0..regions.len() {
+                let region_index = (start + step) % regions.len();
+                let region = &regions[region_index];
                 match state.reserve(region_index, region, length) {
                     Ok((allocation, reservation)) => {
                         placed = Some((allocation, reservation));
@@ -671,11 +714,15 @@ impl ScratchSpace {
             allocations,
             reservations,
             state: Arc::clone(&self.state),
+            _backing: Arc::clone(&self.backing),
         })
     }
 
     fn release(self, transport: &dyn StoreTransport) -> Result<()> {
-        release_registered_regions(transport, self.regions)
+        let mut backing = Arc::try_unwrap(self.backing).map_err(|_| {
+            StoreError::InvalidState("scratch still has active reservations".into())
+        })?;
+        release_registered_regions(transport, std::mem::take(&mut backing.regions))
     }
 }
 
@@ -841,6 +888,7 @@ impl ScratchRegionState {
 
 #[derive(Debug)]
 pub struct ScratchReservation {
+    _backing: Arc<ScratchBacking>,
     allocations: Vec<RegionAllocation>,
     reservations: Vec<ScratchRegionReservation>,
     state: Arc<Mutex<ScratchAllocatorState>>,
@@ -2322,6 +2370,7 @@ mod tests {
             .expect("scratch planning should succeed");
         assert_eq!(allocations.len(), 2);
         assert_eq!((allocations[1].addr as usize) % 16, 0);
+        drop(allocations);
         assert!(
             state
                 .storage_address(&primary, 32)

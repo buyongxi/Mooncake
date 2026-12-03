@@ -74,7 +74,17 @@ struct PreparedPutSource<'a> {
     source: &'a [u8],
     // Transfer requests borrow raw addresses; keep staged bytes reserved for
     // as long as the prepared source is used by any transfer chunk.
-    _scratch: Option<ScratchReservation>,
+    scratch: Option<ScratchReservation>,
+    transport: &'a Arc<dyn StoreTransport>,
+    in_flight: Option<(u64, usize)>,
+}
+
+impl Drop for PreparedPutSource<'_> {
+    fn drop(&mut self) {
+        if let (Some((batch, tasks)), Some(scratch)) = (self.in_flight, self.scratch.take()) {
+            crate::put_quarantine::retain(Arc::clone(self.transport), batch, tasks, scratch);
+        }
+    }
 }
 
 impl PreparedPutSource<'_> {
@@ -93,7 +103,12 @@ impl StoreClient {
             debug_assert_eq!(source.cast_const().cast::<u8>(), value.as_ptr());
             return Ok(PreparedPutSource {
                 source: value,
-                _scratch: None,
+                scratch: None,
+                transport: self
+                    .transport
+                    .as_ref()
+                    .expect("transport checked before preparing PUT"),
+                in_flight: None,
             });
         }
 
@@ -107,11 +122,19 @@ impl StoreClient {
         let source = unsafe { slice::from_raw_parts(scratch[0].addr.cast::<u8>(), value.len()) };
         Ok(PreparedPutSource {
             source,
-            _scratch: Some(scratch),
+            scratch: Some(scratch),
+            transport: self
+                .transport
+                .as_ref()
+                .expect("transport checked before preparing PUT"),
+            in_flight: None,
         })
     }
 
-    fn batch_put_reserve_needs_current_routes(&self, requests: &[BatchPutItem<'_>]) -> Result<bool> {
+    fn batch_put_reserve_needs_current_routes(
+        &self,
+        requests: &[BatchPutItem<'_>],
+    ) -> Result<bool> {
         if self.namespace_quota.is_some() {
             return Ok(true);
         }
@@ -263,7 +286,7 @@ impl StoreClient {
                 let tracker =
                     OperationTracker::new("put_remote_batch_write").input_bytes(remote_bytes);
                 let result = (|| {
-                    let prepared_source = self.prepare_put_source(value, registered_source)?;
+                    let mut prepared_source = self.prepare_put_source(value, registered_source)?;
                     let source = prepared_source.as_slice();
                     let mut requests = Vec::new();
                     for (handle, target_offset, info) in &remote_requests {
@@ -285,6 +308,8 @@ impl StoreClient {
                             (chunk.len() * value.len()) as u64,
                             TransferPacingMode::ThroughputOptimized,
                         );
+                        // Submission may accept a prefix before returning an error.
+                        prepared_source.in_flight = Some((batch_id, chunk.len()));
                         let submit_result = transport.submit_with_hints(batch_id, chunk, &hints);
                         if let Err(error) = submit_result {
                             eprintln!(
@@ -296,7 +321,9 @@ impl StoreClient {
                                 Self::describe_write_targets(targets),
                                 error
                             );
-                            let _ = transport.free_batch(batch_id);
+                            if prepared_source.scratch.is_none() {
+                                let _ = transport.free_batch(batch_id);
+                            }
                             return Err(error);
                         }
                         let request_timeout_ms = request_deadline
@@ -309,7 +336,6 @@ impl StoreClient {
                             self.transfer_stall_timeout,
                             request_deadline.instant(),
                         );
-                        let free_result = transport.free_batch(batch_id);
                         if let Err(error) = wait_result {
                             let store_error = StoreError::from(error.clone());
                             eprintln!(
@@ -324,9 +350,15 @@ impl StoreClient {
                                 Self::describe_write_targets(targets),
                                 store_error
                             );
+                            if prepared_source.scratch.is_none() {
+                                let _ = transport.free_batch(batch_id);
+                            }
                             return Err(store_error);
                         }
-                        free_result?;
+                        // Successful completion proves source consumption. A
+                        // cleanup error alone must not quarantine these bytes.
+                        prepared_source.in_flight = None;
+                        transport.free_batch(batch_id)?;
                     }
                     Ok(())
                 })();

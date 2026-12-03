@@ -2,6 +2,41 @@
 
 This document collects the main runtime knobs exposed by the current implementation.
 
+## Remote PUT scratch lifetime
+
+Single-object remote PUTs that stage caller data reserve space from the local
+scratch pool (`local_buffer_size` in the compatibility setup). The reservation
+covers submission, completion polling, and cleanup of every transfer chunk.
+Concurrent staged writes therefore share a fixed capacity; an exhausted pool
+returns an allocator error rather than overwriting another write's source.
+
+If submission or waiting fails without proof of source consumption, Store-RS
+returns the original error but retains the reservation, batch handle, transport,
+and backing registration. A background worker checks individual tasks for late
+successful completion and then releases the reservation. It does not publish a
+late success to the caller. Cleanup errors after confirmed successful completion
+do not keep source bytes quarantined.
+
+The current transport interface does not provide a portable physical-termination
+receipt for failed, canceled, invalid, or timed-out tasks. These statuses, a
+polling error, and accepted deferred batch cleanup do **not** authorize reuse.
+If all tasks cannot subsequently be confirmed successful, the reservation stays
+quarantined until process exit. This is intentionally conservative: permanent
+failures can exhaust a client's scratch pool. Retained reservations remain
+charged to that pool; Store-RS does not allocate replacement pools on timeout.
+
+Client shutdown defers scratch unregistration, allocation release, and remote
+handle closure until its last reservation is gone. Classic metadata recovery
+republishes metadata without replacing the engine, preserving batch handles used
+to query late completion. A worker startup failure also preserves the retained
+resources and emits an error.
+
+This protection applies to client-owned scratch in single-object remote writes.
+It does not transfer ownership of caller-registered buffers, establish remote
+destination safety after failed writes, or add a generic transport cancellation
+contract. Registered-buffer callers must continue to honor the native engine's
+buffer-lifetime requirements.
+
 ## Tenant Policy Precedence
 
 Tenant-scoped routing and resource policy should be authored through `mooncake-store-rs-admin policy ...`

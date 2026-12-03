@@ -79,7 +79,19 @@ impl Gate {
     }
 }
 
+struct SavedWrite {
+    source: usize,
+    target_id: u64,
+    target_offset: u64,
+    length: u64,
+}
+
 struct DelayedTransport {
+    defer_source: AtomicBool,
+    pending: Mutex<Option<(u64, Vec<SavedWrite>)>>,
+    pending_status: Mutex<TransferStatus>,
+    completed_prefix: AtomicUsize,
+    cleanup_calls: AtomicUsize,
     inner: TestTransport,
     point: DelayPoint,
     armed: AtomicBool,
@@ -90,6 +102,39 @@ struct DelayedTransport {
 }
 
 impl DelayedTransport {
+    fn consume_pending(&self) -> Vec<u8> {
+        let mut pending = self.pending.lock();
+        let (batch, writes) = pending
+            .as_ref()
+            .expect("a submitted batch must remain owned");
+        let requests = writes
+            .iter()
+            .map(|write| TransferRequest {
+                opcode: mooncake_store_rs_transport::Opcode::Write,
+                source: write.source as *mut c_void,
+                target_id: write.target_id,
+                target_offset: write.target_offset,
+                length: write.length,
+            })
+            .collect::<Vec<_>>();
+        // The test releases native source consumption only after the caller
+        // has returned and attempted reuse (or destroyed the client).
+        let bytes = requests
+            .iter()
+            .flat_map(|request| {
+                unsafe {
+                    std::slice::from_raw_parts(request.source.cast::<u8>(), request.length as usize)
+                }
+                .iter()
+                .copied()
+            })
+            .collect();
+        self.inner.submit(*batch, &requests).unwrap();
+        pending.take();
+        self.defer_source.store(false, Ordering::SeqCst);
+        bytes
+    }
+
     fn pause_once(&self, point: DelayPoint) {
         if self.point == point
             && self.delay_calls.fetch_add(1, Ordering::SeqCst)
@@ -150,6 +195,7 @@ impl StoreTransport for DelayedTransport {
     }
 
     fn free_batch(&self, batch: u64) -> Result<()> {
+        self.cleanup_calls.fetch_add(1, Ordering::SeqCst);
         self.pause_once(DelayPoint::Free);
         self.inner.free_batch(batch)?;
         if *self.failure.lock() == Some(FailurePoint::Free) {
@@ -163,6 +209,28 @@ impl StoreTransport for DelayedTransport {
         // its payload. The default TestTransport copies synchronously and
         // otherwise hides reuse of a released scratch reservation.
         self.pause_once(DelayPoint::Submit);
+        if self.defer_source.load(Ordering::SeqCst) {
+            let mut pending = self.pending.lock();
+            assert!(pending.is_none());
+            *pending = Some((
+                batch,
+                requests
+                    .iter()
+                    .map(|request| SavedWrite {
+                        source: request.source as usize,
+                        target_id: request.target_id,
+                        target_offset: request.target_offset,
+                        length: request.length,
+                    })
+                    .collect(),
+            ));
+            if *self.failure.lock() == Some(FailurePoint::Submit) {
+                return Err(StoreError::Transport(
+                    "injected submit failure after acceptance".into(),
+                ));
+            }
+            return Ok(());
+        }
         if *self.failure.lock() == Some(FailurePoint::Submit) {
             return Err(StoreError::Transport("injected submit failure".into()));
         }
@@ -170,6 +238,16 @@ impl StoreTransport for DelayedTransport {
     }
 
     fn task_status(&self, batch: u64, task: usize) -> Result<TransferProgress> {
+        if self.pending.lock().is_some() {
+            return Ok(TransferProgress {
+                status: if task < self.completed_prefix.load(Ordering::SeqCst) {
+                    TransferStatus::Completed
+                } else {
+                    *self.pending_status.lock()
+                },
+                transferred_bytes: 0,
+            });
+        }
         self.inner.task_status(batch, task)
     }
 
@@ -187,6 +265,12 @@ impl StoreTransport for DelayedTransport {
             }
             _ => {}
         }
+        if self.pending.lock().is_some() {
+            return Ok(TransferProgress {
+                status: *self.pending_status.lock(),
+                transferred_bytes: 0,
+            });
+        }
         self.inner.overall_status(batch)
     }
 }
@@ -196,6 +280,11 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
     let base_transport = TestTransport::new("scratch-owner-segment");
     let gate = Arc::new(Gate::default());
     let transport = Arc::new(DelayedTransport {
+        defer_source: AtomicBool::new(false),
+        pending: Mutex::new(None),
+        pending_status: Mutex::new(TransferStatus::Pending),
+        completed_prefix: AtomicUsize::new(0),
+        cleanup_calls: AtomicUsize::new(0),
         inner: base_transport.peer("scratch-writer-segment"),
         point,
         armed: AtomicBool::new(true),
@@ -348,14 +437,18 @@ fn remote_put_releases_scratch_on_error_return() {
             "expected {failure:?}, got {error:?}"
         );
         *transport.failure.lock() = None;
-        writer
-            .state
-            .lock()
-            .memory_ref()
-            .unwrap()
-            .plan_scratch(&[SCRATCH_BYTES])
-            .expect("an error return must release its scratch reservation");
-        assert!(transport.inner.state.lock().live_batches.is_empty());
+        // An ambiguous failure must retain the handle until the reaper has
+        // checked completion. TestTransport confirms synchronous consumption.
+        eventually(|| {
+            writer
+                .state
+                .lock()
+                .memory_ref()
+                .unwrap()
+                .plan_scratch(&[SCRATCH_BYTES])
+                .is_ok()
+        });
+        eventually(|| transport.inner.state.lock().live_batches.is_empty());
     }
 }
 
@@ -381,4 +474,150 @@ fn registered_remote_put_does_not_reserve_scratch() {
     result.expect("registered sources should work with no available scratch space");
     assert_eq!(owner.get("registered").unwrap(), payload);
     drop(scratch);
+}
+
+fn eventually(mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late PUT was not reclaimed"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn asynchronous_error(
+    failure: Option<FailurePoint>,
+    status: TransferStatus,
+    shutdown: bool,
+    split: bool,
+) {
+    let (owner, mut writer, transport) = clients(DelayPoint::Submit);
+    transport.armed.store(false, Ordering::SeqCst);
+    transport.defer_source.store(true, Ordering::SeqCst);
+    *transport.failure.lock() = failure;
+    *transport.pending_status.lock() = status;
+    writer.request_timeout_override = Some(Duration::ZERO);
+    if split {
+        transport.inner.set_max_registration_bytes(Some(16));
+        writer.bandwidth_shaping = Some(BandwidthShaping::new().max_remote_batch_burst_items(8));
+        transport.completed_prefix.store(1, Ordering::SeqCst);
+    }
+    let target = ReplicaWriteTarget {
+        storage_runtime: owner.runtime_id().clone(),
+        segment_name: SegmentName::new("scratch-owner-segment"),
+        transport_endpoint: None,
+        target_chunks: Vec::new(),
+    };
+    let reservation = owner
+        .allocator
+        .lock()
+        .reserve_any(owner.runtime_id(), 64)
+        .unwrap();
+    let error = writer
+        .write_reserved_replicas(&[target], &[reservation], &[7; 64], None)
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Transport(_)));
+    let source = transport.pending.lock().as_ref().unwrap().1[0].source;
+    // A second full-pool allocation must fail before it can overwrite A.
+    assert!(writer
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[SCRATCH_BYTES])
+        .is_err());
+    assert_eq!(
+        transport.cleanup_calls.load(Ordering::SeqCst),
+        0,
+        "free_batch would invalidate the only late-completion handle"
+    );
+    *transport.failure.lock() = None;
+    if shutdown {
+        drop(writer);
+        assert!(
+            transport
+                .inner
+                .state
+                .lock()
+                .registered_memory
+                .contains_key(&source),
+            "shutdown must preserve the source registration"
+        );
+        assert_eq!(transport.consume_pending(), vec![7; 64]);
+        eventually(|| {
+            !transport
+                .inner
+                .state
+                .lock()
+                .registered_memory
+                .contains_key(&source)
+        });
+    } else {
+        writer.request_timeout_override = Some(Duration::from_secs(15));
+        let replacement = [0xa7; SCRATCH_BYTES];
+        assert!(writer.put("replacement", &replacement).is_err());
+        assert_eq!(transport.consume_pending(), vec![7; 64]);
+        eventually(|| {
+            writer
+                .state
+                .lock()
+                .memory_ref()
+                .unwrap()
+                .plan_scratch(&[SCRATCH_BYTES])
+                .is_ok()
+        });
+        writer.put("replacement", &replacement).unwrap();
+        transport.inner.set_max_registration_bytes(None);
+        assert_eq!(owner.get("replacement").unwrap(), replacement);
+    }
+    eventually(|| transport.inner.state.lock().live_batches.is_empty());
+}
+
+#[test]
+fn timed_out_put_retains_source_until_late_consumption() {
+    asynchronous_error(None, TransferStatus::Pending, false, false);
+}
+
+#[test]
+fn polling_error_retains_asynchronous_put() {
+    asynchronous_error(
+        Some(FailurePoint::Poll),
+        TransferStatus::Pending,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn partially_submitted_put_retains_source() {
+    asynchronous_error(
+        Some(FailurePoint::Submit),
+        TransferStatus::Pending,
+        false,
+        false,
+    );
+}
+
+#[test]
+fn logical_terminal_status_does_not_release_put_source() {
+    for status in [
+        TransferStatus::Failed,
+        TransferStatus::Canceled,
+        TransferStatus::Timeout,
+        TransferStatus::Invalid,
+    ] {
+        asynchronous_error(None, status, false, false);
+    }
+}
+
+#[test]
+fn one_completed_task_does_not_release_sibling_sources() {
+    asynchronous_error(None, TransferStatus::Failed, false, true);
+}
+
+#[test]
+fn client_shutdown_preserves_pending_put_memory_and_registration() {
+    asynchronous_error(None, TransferStatus::Pending, true, false);
 }
