@@ -11,3 +11,5 @@ pub use delete_marker::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 pub use gauges::RouteGaugeSnapshot;
 pub use local::{route_has_readable_replicas, LocalRouteTable};
 pub use readable::ReadableOwners;
+
+mod extend;

@@ -1,9 +1,10 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
 use std::ops::Bound;
 use std::sync::Arc;
 
+use super::extend::ExtendibleMap;
 use hashlink::LinkedHashMap;
 use mooncake_store_core::{
     route_reuse_identity, AllocationRouteIdentity, AllocationRouteReference,
@@ -159,16 +160,16 @@ fn suspect_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
 
 #[derive(Default)]
 pub struct LocalRouteTable {
-    routes: HashMap<Arc<str>, StoredRoute>,
+    routes: ExtendibleMap<Arc<str>, StoredRoute>,
     intern: Interner,
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
-    allocation_start_index: HashMap<AllocKey, AllocSlot>,
+    allocation_start_index: ExtendibleMap<AllocKey, AllocSlot>,
     owner_epochs: HashMap<OwnerKey, u64>,
     // Snapshot tokens are taken from this clock. Dropping an owner that no
     // longer has routes must not let the next generation reuse an old token.
     owner_epoch_clock: u64,
-    scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
-    reuse_index: HashMap<u128, AllocSlot>,
+    scope_index: ExtendibleMap<NamespaceScope, ExtendibleMap<Arc<str>, ()>>,
+    reuse_index: ExtendibleMap<u128, AllocSlot>,
     delete_markers: DeleteMarkerStore,
     suspects: LinkedHashMap<ObjectKey, SuspectRoute>,
     suspect_bytes: usize,
@@ -364,10 +365,13 @@ impl LocalRouteTable {
     }
 
     pub fn list_routes(&self) -> Vec<ObjectRoute> {
-        self.routes
-            .iter()
-            .map(|(key, route)| self.materialize(key, route))
-            .collect()
+        let mut routes = Vec::with_capacity(self.routes.len());
+        routes.extend(
+            self.routes
+                .iter()
+                .map(|(key, route)| self.materialize(key, route)),
+        );
+        routes
     }
 
     pub fn allocation_route_references(
@@ -545,7 +549,7 @@ impl LocalRouteTable {
         self.scope_index
             .get(scope)
             .into_iter()
-            .flat_map(|keys| keys.iter())
+            .flat_map(|keys| keys.iter().map(|(key, _)| key))
             .filter_map(|key| {
                 self.routes
                     .get(key.as_ref())
@@ -838,10 +842,18 @@ impl LocalRouteTable {
             insert_unique_slot(&mut self.allocation_start_index, start, key);
         }
         if let Some(scope) = route.scope_key(key.as_ref()) {
-            self.scope_index
-                .entry(scope)
-                .or_default()
-                .insert(key.clone());
+            self.scope_index.upsert(
+                scope,
+                key,
+                |key| {
+                    let mut set = ExtendibleMap::default();
+                    set.insert(key.clone(), ());
+                    (set, ())
+                },
+                |set, key| {
+                    set.insert(key.clone(), ());
+                },
+            );
         }
         if let Some(fingerprint) = route.reuse_fingerprint() {
             insert_unique_slot(&mut self.reuse_index, fingerprint, key);
@@ -959,19 +971,23 @@ impl<'a> Iterator for AllocSlotIter<'a> {
 }
 
 fn insert_unique_slot<K: Eq + Hash>(
-    index: &mut HashMap<K, AllocSlot>,
+    index: &mut ExtendibleMap<K, AllocSlot>,
     identity: K,
     key: &Arc<str>,
 ) {
-    match index.entry(identity) {
-        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().insert(key.clone()),
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(AllocSlot::one(key.clone()));
-        }
-    }
+    index.upsert(
+        identity,
+        key,
+        |key| (AllocSlot::one(key.clone()), ()),
+        |slot, key| slot.insert(key.clone()),
+    );
 }
 
-fn remove_unique_slot<K: Eq + Hash>(index: &mut HashMap<K, AllocSlot>, identity: &K, key: &str) {
+fn remove_unique_slot<K: Eq + Hash>(
+    index: &mut ExtendibleMap<K, AllocSlot>,
+    identity: &K,
+    key: &str,
+) {
     let remove = {
         let Some(slot) = index.get_mut(identity) else {
             return;
@@ -998,7 +1014,7 @@ fn remove_ordered_index_key<K: Eq + Hash>(
 }
 
 fn remove_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, HashSet<Arc<str>>>,
+    index: &mut ExtendibleMap<K, ExtendibleMap<Arc<str>, ()>>,
     identity: &K,
     key: &str,
 ) {
@@ -1686,7 +1702,7 @@ mod tests {
             pointer
         );
         assert_eq!(
-            table.scope_index[&scope].iter().next().unwrap().as_ptr(),
+            table.scope_index[&scope].iter().next().unwrap().0.as_ptr(),
             pointer
         );
         assert!(table.reuse_index[&reuse_fingerprint(&reuse)].is_inline());
@@ -1882,7 +1898,7 @@ mod tests {
 
     fn assert_gauges_match_routes(table: &LocalRouteTable) {
         let mut expected = RouteGaugeSnapshot::default();
-        for (key, route) in &table.routes {
+        for (key, route) in table.routes.iter() {
             let tenant = key
                 .split_once("::")
                 .or_else(|| key.split_once('/'))
