@@ -1653,6 +1653,63 @@ mod tests {
     }
 
     #[test]
+    fn route_index_splits_preserve_cas_and_reverse_lookups() {
+        let mut table = LocalRouteTable::default();
+        let shared = NamespaceScope::new("tenant", "domain", "shared");
+        // Grow both the scope directory and a single scope's membership set.
+        let n = 4096;
+        for i in 0..2 * n {
+            let key = ObjectKey::new(format!("tenant::route-{i}"));
+            let mut route = test_route(&key, 1);
+            route.namespace = Some(if i < n {
+                shared.clone()
+            } else {
+                NamespaceScope::new("tenant", "domain", format!("scope-{i}"))
+            });
+            route.logical_key = Some(format!("route-{i}"));
+            route.canonical_key = Some(format!("canonical-{i}"));
+            route.replicas[0].allocation_id = Some(i as u64 + 1);
+            route.replicas[0].segment_offset = i as u64 * 128;
+            assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+        }
+        assert_eq!(table.list_in_scope(&shared).len(), n);
+        assert_eq!(table.scope_index.len(), n + 1);
+        let routes = table.list_routes();
+        assert_eq!(routes.len(), 2 * n);
+        assert_eq!(routes.capacity(), routes.len());
+        assert_gauges_match_routes(&table);
+        for route in routes {
+            let key = &route.key;
+            let replica = &route.replicas[0];
+            let identity = AllocationRouteIdentity {
+                owner: replica.owner.clone(),
+                segment_name: replica.segment_name.clone(),
+                offset_bytes: replica.segment_offset,
+                length_bytes: replica.length,
+                allocation_id: replica.allocation_id.unwrap(),
+            };
+            let refs = table.allocation_route_reference_keys(&[identity]).unwrap();
+            assert_eq!(refs[0].route_key.as_ref(), Some(key));
+            let reuse = route_reuse_identity(&route).unwrap();
+            assert_eq!(
+                table.list_reuse_candidates(&reuse),
+                std::slice::from_ref(&route)
+            );
+            assert!(
+                table
+                    .compare_and_swap(key, Some(route.version), None)
+                    .applied
+            );
+            assert!(table.delete_marker(key).is_some());
+            assert!(!table.compare_and_swap(key, None, Some(&route)).applied);
+        }
+        assert!(table.routes.is_empty() && table.owner_index.is_empty());
+        assert!(table.scope_index.is_empty() && table.reuse_index.is_empty());
+        assert!(table.allocation_start_index.is_empty());
+        assert_gauges_match_routes(&table);
+    }
+
+    #[test]
     fn reverse_indexes_share_one_immutable_key_allocation() {
         let key = ObjectKey::new("tenant::shared-key");
         let mut route = test_route(&key, 1);

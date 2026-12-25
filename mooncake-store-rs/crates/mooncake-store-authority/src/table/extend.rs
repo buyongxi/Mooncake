@@ -4,7 +4,9 @@ use std::{
     hash::{BuildHasher, Hash, RandomState},
 };
 
-const LIMIT: usize = 2048 * 7 / 8;
+const SHARD_BUCKETS: usize = 1024;
+const LIMIT: usize = SHARD_BUCKETS * 7 / 8;
+const SPLIT_MIN: usize = LIMIT * 3 / 4;
 const MAX_DEPTH: u8 = 24;
 
 struct Shard<K, V> {
@@ -43,22 +45,25 @@ impl<K, V> Directory<K, V> {
     }
 }
 
+impl<K, V> Layout<K, V> {
+    #[inline]
+    fn at_mut(&mut self, h: u64) -> &mut HashTable<(K, V)> {
+        match self {
+            Layout::Single(t) => t,
+            Layout::Split(d) => {
+                let i = d.slot(h);
+                &mut d.shards[i].table
+            }
+        }
+    }
+}
+
 impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
     #[inline]
     fn at(&self, h: u64) -> &HashTable<(K, V)> {
         match &self.layout {
             Layout::Single(t) => t,
             Layout::Split(d) => &d.shards[d.slot(h)].table,
-        }
-    }
-    #[inline]
-    fn at_mut(&mut self, h: u64) -> &mut HashTable<(K, V)> {
-        match &mut self.layout {
-            Layout::Single(t) => t,
-            Layout::Split(d) => {
-                let i = d.slot(h);
-                &mut d.shards[i].table
-            }
         }
     }
     #[inline]
@@ -91,7 +96,8 @@ impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
         K: Borrow<Q>,
     {
         let h = self.seed.hash_one(key);
-        self.at_mut(h)
+        self.layout
+            .at_mut(h)
             .find_mut(h, |(k, _)| k.borrow() == key)
             .map(|x| &mut x.1)
     }
@@ -102,6 +108,7 @@ impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
     {
         let h = self.seed.hash_one(key);
         let (_, v) = self
+            .layout
             .at_mut(h)
             .find_entry(h, |(k, _)| k.borrow() == key)
             .ok()?
@@ -111,10 +118,62 @@ impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
         Some(v)
     }
 
-    // Split once on an absent key. If even the next bit cannot separate
-    // this shard, let the table grow normally; retry at the next doubling.
+    // Called only for an absent key when the table has no growth budget.
+    // capacity() includes the live entries, but excludes unusable tombstones.
     #[cold]
-    fn split(&mut self, h: u64) {
+    fn prepare_insert(&mut self, h: u64) {
+        let (table, depth) = match &mut self.layout {
+            Layout::Single(t) => (t, 0),
+            Layout::Split(d) => {
+                let i = d.slot(h);
+                let s = &mut d.shards[i];
+                (&mut s.table, s.depth)
+            }
+        };
+        let n = table.len();
+        if table.num_buckets() < SHARD_BUCKETS || n < LIMIT / 2 {
+            // Small tables grow normally. Below half full hashbrown can
+            // recover tombstones in place, including the pending insertion.
+            return;
+        }
+        let seed = &self.seed;
+        if n < SPLIT_MIN {
+            // Clear tombstones without doubling the shard. Near the limit,
+            // split instead so churn cannot repeatedly rebuild a full table.
+            let mut clean = HashTable::with_capacity(LIMIT);
+            for pair in table.drain() {
+                clean.insert_unique(seed.hash_one(&pair.0), pair, |(k, _)| seed.hash_one(k));
+            }
+            *table = clean;
+            return;
+        }
+        if depth >= MAX_DEPTH {
+            return;
+        }
+
+        let bit = 1usize << depth;
+        let right_side = |hash: u64| (hash >> 32) as usize & bit != 0;
+        // Check existing entries only. Counting the pending key could grow
+        // the directory every time that one key is inserted and removed.
+        // Usually the first few probes suffice. On a one-sided partition,
+        // leave the directory untouched and let hashbrown grow the table.
+        let mut sides = table.iter().map(|(key, _)| right_side(seed.hash_one(key)));
+        let Some(first) = sides.next() else { return };
+        if sides.all(|side| side == first) {
+            return;
+        }
+        let mut left = HashTable::with_capacity(LIMIT);
+        let mut right = HashTable::with_capacity(LIMIT);
+        for pair in table.drain() {
+            let hash = seed.hash_one(&pair.0);
+            let target = if right_side(hash) {
+                &mut right
+            } else {
+                &mut left
+            };
+            target.insert_unique(hash, pair, |(k, _)| seed.hash_one(k));
+        }
+        *table = left;
         if let Layout::Single(t) = &mut self.layout {
             self.layout = Layout::Split(Box::new(Directory {
                 index: vec![0],
@@ -128,30 +187,10 @@ impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
             unreachable!()
         };
         let i = d.slot(h);
-        let depth = d.shards[i].depth;
-        if depth >= MAX_DEPTH {
-            return;
-        }
-        let bit = 1usize << depth;
+        d.shards[i].depth += 1;
         if d.index.len() == bit {
             d.index.extend_from_within(..);
         }
-        let mut left = HashTable::with_capacity(LIMIT);
-        let mut right = HashTable::with_capacity(LIMIT);
-        let seed = &self.seed;
-        for pair in d.shards[i].table.drain() {
-            let hash = seed.hash_one(&pair.0);
-            let target = if (hash >> 32) as usize & bit == 0 {
-                &mut left
-            } else {
-                &mut right
-            };
-            target.insert_unique(hash, pair, |(k, _)| seed.hash_one(k));
-        }
-        d.shards[i] = Shard {
-            depth: depth + 1,
-            table: left,
-        };
         let id = d.shards.len() as u32;
         d.shards.push(Shard {
             depth: depth + 1,
@@ -171,25 +210,23 @@ impl<K: Eq + Hash, V> ExtendibleMap<K, V> {
         update: impl FnOnce(&mut V, T) -> R,
     ) -> R {
         let h = self.seed.hash_one(&key);
-        let t = self.at(h);
-        let n = t.len();
-        if n >= LIMIT && n.is_multiple_of(LIMIT) && (n / LIMIT).is_power_of_two() {
-            if t.find(h, |(k, _)| *k == key).is_some() {
-                return update(
-                    &mut self.at_mut(h).find_mut(h, |(k, _)| *k == key).unwrap().1,
-                    input,
-                );
+        let t = self.layout.at_mut(h);
+        if t.len() == t.capacity() {
+            // entry() reserves before testing equality. A replacement must
+            // not rehash a full shard while holding the authority write lock.
+            if let Some((_, value)) = t.find_mut(h, |(k, _)| *k == key) {
+                return update(value, input);
             }
-            self.split(h);
+            self.prepare_insert(h);
+            let (value, r) = create(input);
+            let seed = &self.seed;
+            self.layout
+                .at_mut(h)
+                .insert_unique(h, (key, value), |(k, _)| seed.hash_one(k));
+            self.len += 1;
+            return r;
         }
         let seed = &self.seed;
-        let t = match &mut self.layout {
-            Layout::Single(t) => t,
-            Layout::Split(d) => {
-                let i = d.slot(h);
-                &mut d.shards[i].table
-            }
-        };
         match t.entry(h, |(k, _)| *k == key, |(k, _)| seed.hash_one(k)) {
             Entry::Occupied(mut e) => update(&mut e.get_mut().1, input),
             Entry::Vacant(e) => {
@@ -238,5 +275,116 @@ where
     type Output = V;
     fn index(&self, q: &Q) -> &V {
         self.get(q).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::Hasher;
+
+    #[derive(PartialEq, Eq)]
+    struct Colliding(usize);
+
+    impl Hash for Colliding {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u64(0);
+        }
+    }
+
+    fn full_cluster() -> ExtendibleMap<Colliding, usize> {
+        let mut map = ExtendibleMap::default();
+        for i in 0..LIMIT {
+            map.insert(Colliding(i), i);
+        }
+        map
+    }
+
+    #[test]
+    fn colliding_churn_at_limit_does_not_grow_the_directory() {
+        let mut map = full_cluster();
+        assert_eq!(map.insert(Colliding(0), 1), Some(0));
+        assert!(matches!(map.layout, Layout::Single(_)));
+        for i in LIMIT..LIMIT + 100 {
+            assert_eq!(map.insert(Colliding(i), i), None);
+            assert_eq!(map.remove(&Colliding(i)), Some(i));
+            assert!(matches!(map.layout, Layout::Single(_)));
+        }
+        assert_eq!(map.len(), LIMIT);
+        for i in 1..LIMIT {
+            assert_eq!(map.get(&Colliding(i)), Some(&i));
+        }
+    }
+
+    #[test]
+    fn exhausted_growth_budget_does_not_resize_on_overwrite() {
+        let mut map = full_cluster();
+        // Deleting inside a long probe chain leaves tombstones. An entry()
+        // reservation here would double the table even for an occupied key.
+        for i in 0..LIMIT / 2 {
+            map.remove(&Colliding(i));
+        }
+        let h = map.seed.hash_one(Colliding(LIMIT - 1));
+        let t = map.at(h);
+        assert_eq!(t.len(), t.capacity());
+        let buckets = t.num_buckets();
+        assert_eq!(map.insert(Colliding(LIMIT - 1), 7), Some(LIMIT - 1));
+        assert_eq!(map.at(h).num_buckets(), buckets);
+        assert_eq!(map.at(h).capacity(), LIMIT / 2);
+        assert_eq!(map.len(), LIMIT / 2);
+        assert_eq!(map.insert(Colliding(LIMIT), 9), None);
+        assert_eq!(map.at(h).num_buckets(), buckets);
+        assert_eq!(map.get(&Colliding(LIMIT)), Some(&9));
+        assert_eq!(map.get(&Colliding(LIMIT - 1)), Some(&7));
+    }
+
+    #[test]
+    fn churn_keeps_shards_within_the_bucket_limit() {
+        for live in [LIMIT * 2 / 5, LIMIT * 13 / 20, LIMIT * 17 / 20] {
+            let mut map = ExtendibleMap::default();
+            for i in 0..live {
+                map.insert(i, i);
+            }
+            let rounds = LIMIT * 20;
+            for i in 0..rounds {
+                assert_eq!(map.remove(&i), Some(i));
+                assert_eq!(map.insert(i + live, i + live), None);
+            }
+            assert_eq!(map.len(), live);
+            for i in rounds..rounds + live {
+                assert_eq!(map.get(&i), Some(&i));
+            }
+            match &map.layout {
+                Layout::Single(t) => assert!(t.num_buckets() <= SHARD_BUCKETS),
+                Layout::Split(d) => {
+                    assert!(d
+                        .shards
+                        .iter()
+                        .all(|s| s.table.num_buckets() <= SHARD_BUCKETS));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multilevel_splits_preserve_lookup_mutation_and_iteration() {
+        let mut map = ExtendibleMap::default();
+        let n = 32 * LIMIT + 1;
+        for k in 0..n {
+            map.insert(k, k);
+        }
+        for k in 0..n {
+            *map.get_mut(&k).unwrap() += 1;
+        }
+        for k in (0..n).step_by(2) {
+            assert_eq!(map.remove(&k), Some(k + 1));
+        }
+        let mut entries = map.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>();
+        entries.sort_unstable();
+        assert_eq!(map.len(), n / 2);
+        assert_eq!(
+            entries,
+            (1..n).step_by(2).map(|k| (k, k + 1)).collect::<Vec<_>>()
+        );
     }
 }
