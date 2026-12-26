@@ -160,16 +160,18 @@ fn suspect_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
 
 #[derive(Default)]
 pub struct LocalRouteTable {
+    // Stagger the split waves of indexes that grow together. After the
+    // initial 2, 3, 5 or 7 roots, each directory doubles independently.
     routes: ExtendibleMap<Arc<str>, StoredRoute>,
     intern: Interner,
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
-    allocation_start_index: ExtendibleMap<AllocKey, AllocSlot>,
+    allocation_start_index: ExtendibleMap<AllocKey, AllocSlot, 3>,
     owner_epochs: HashMap<OwnerKey, u64>,
     // Snapshot tokens are taken from this clock. Dropping an owner that no
     // longer has routes must not let the next generation reuse an old token.
     owner_epoch_clock: u64,
-    scope_index: ExtendibleMap<NamespaceScope, ExtendibleMap<Arc<str>, ()>>,
-    reuse_index: ExtendibleMap<u128, AllocSlot>,
+    scope_index: ExtendibleMap<NamespaceScope, ScopeMembers>,
+    reuse_index: ExtendibleMap<u128, AllocSlot, 5>,
     delete_markers: DeleteMarkerStore,
     suspects: LinkedHashMap<ObjectKey, SuspectRoute>,
     suspect_bytes: usize,
@@ -970,8 +972,8 @@ impl<'a> Iterator for AllocSlotIter<'a> {
     }
 }
 
-fn insert_unique_slot<K: Eq + Hash>(
-    index: &mut ExtendibleMap<K, AllocSlot>,
+fn insert_unique_slot<K: Eq + Hash, const N: usize>(
+    index: &mut ExtendibleMap<K, AllocSlot, N>,
     identity: K,
     key: &Arc<str>,
 ) {
@@ -983,8 +985,8 @@ fn insert_unique_slot<K: Eq + Hash>(
     );
 }
 
-fn remove_unique_slot<K: Eq + Hash>(
-    index: &mut ExtendibleMap<K, AllocSlot>,
+fn remove_unique_slot<K: Eq + Hash, const N: usize>(
+    index: &mut ExtendibleMap<K, AllocSlot, N>,
     identity: &K,
     key: &str,
 ) {
@@ -1013,8 +1015,10 @@ fn remove_ordered_index_key<K: Eq + Hash>(
     }
 }
 
+type ScopeMembers = ExtendibleMap<Arc<str>, (), 7>;
+
 fn remove_index_key<K: Eq + Hash>(
-    index: &mut ExtendibleMap<K, ExtendibleMap<Arc<str>, ()>>,
+    index: &mut ExtendibleMap<K, ScopeMembers>,
     identity: &K,
     key: &str,
 ) {
